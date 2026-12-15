@@ -5,7 +5,7 @@
  * Highlight Mirror for Zotero 7+
  *
  * 1) 번역 노트의 하이라이트  →  원문 PDF 하이라이트 주석 (댓글 = 번역문)
- * 2) 원문 PDF  →  Claude API로 단락 단위 번역 노트 + 원문 대응표
+ * 2) 원문 PDF  →  Claude 또는 OpenAI API로 단락 단위 번역 노트 + 원문 대응표
  * 3) 노트 → PDF 반영은 우클릭 메뉴로만 (노트를 고칠 때마다 자동 반영하지 않음 — 읽는 중 리더가 튀는 문제)
  *
  * 모듈 구성: noteParser / pdfText / matcher / claude / annotator / state / ui / prefs
@@ -18,6 +18,7 @@ var HighlightMirror = {
 	TAG: "highlight-mirror",
 	API_URL: "https://api.anthropic.com/v1/messages",
 	API_VERSION: "2026-10-21",
+	OPENAI_API_URL: "https://api.openai.com/v1/responses",
 
 	_notifierID: null,
 	_timers: new Map(), // noteID -> timer id
@@ -143,7 +144,7 @@ var HighlightMirror = {
 
 	/** 자동 번역 전 검사: 키, 중복, 길이, 언어 */
 	async autoTranslate(parent, pdf) {
-		if (!(this.pref("apiKey") || "").trim()) {
+		if (!this.claude.keyFor(this.claude.mainModel())) {
 			this.log("autoTranslate: no API key, skipping");
 			return;
 		}
@@ -195,7 +196,7 @@ var HighlightMirror = {
 
 		let translate = doc.createXULElement("menuitem");
 		translate.id = "hm-menu-translate";
-		translate.setAttribute("label", "번역 노트 만들기·다듬기 (Claude)");
+		translate.setAttribute("label", "번역 노트 만들기·다듬기 (AI)");
 		translate.addEventListener("command", () => this.translateSelected(window));
 
 		menu.append(sep, sync, translate);
@@ -601,7 +602,7 @@ ${e.stack || ""}`);
 		// 1) 노트를 먼저 만들어 바로 보이게 하고, 구간이 끝날 때마다 블록을 덧붙인다
 		let meta = this.paperMeta(parent);
 		let headParas = [
-			`<p><em>Highlight Mirror가 Claude API로 만든 개인 연구용 번역입니다. 하이라이트하면 원문 PDF에 같은 자리로 주석이 달립니다.</em></p>`,
+			`<p><em>Highlight Mirror가 ${this.claude.provider(this.claude.mainModel()).label} API로 만든 개인 연구용 번역입니다. 하이라이트하면 원문 PDF에 같은 자리로 주석이 달립니다.</em></p>`,
 			`<p>${this.escape(meta.authors ? meta.authors + " " : "")}${meta.year ? `(${meta.year}) ` : ""}“${this.escape(title)}” 전문 ${lang} 번역. 원문의 절 구성·표·그림·목록·인용을 유지하고, 인용문헌의 저자명과 서지정보는 원문 표기를 둔다.</p>`,
 		];
 		if (meta.journal) headParas.push(`<p>게재지: ${this.escape(meta.journal)}${meta.year ? ` (${meta.year})` : ""}</p>`);
@@ -887,8 +888,8 @@ ${e.stack || ""}`);
 	},
 
 	async polishNotes(notes) {
-		if (!(this.pref("apiKey") || "").trim()) {
-			this.notify("API 키 없음", "설정 → Highlight Mirror에서 Claude API 키를 입력하세요.");
+		if (!this.claude.keyFor(this.claude.polishModel())) {
+			this.notify("API 키 없음", "설정 → Highlight Mirror에서 고른 모델의 API 키를 입력하세요.");
 			return;
 		}
 		let pw = new Zotero.ProgressWindow({ closeOnClick: false });
@@ -1551,7 +1552,7 @@ ${e.stack || ""}`);
 		},
 	},
 
-	// ======================================================================= claude
+	// ======================================================================= claude (Claude·OpenAI 공용 호출부)
 	claude: {
 		modelSupportsFallback(model) {
 			return /^claude-(opus-5|sonnet-5-5|fable)/.test(model);
@@ -1568,12 +1569,50 @@ ${e.stack || ""}`);
 			return /timeout|timed out|offline|network|NS_ERROR|connection/i.test(e?.message || String(e)) || !status;
 		},
 
-		async request({ system, user, maxTokens = 16000, model }) {
-			let apiKey = (HighlightMirror.pref("apiKey") || "").trim();
-			if (!apiKey) {
-				throw new Error("Claude API 키가 없습니다. 설정 → Highlight Mirror에서 입력하세요.");
+		/** 모델 이름으로 어느 회사 API인지 정한다 */
+		provider(model) {
+			return /^claude-/.test(model) ? this.PROVIDERS.anthropic : this.PROVIDERS.openai;
+		},
+
+		PROVIDERS: {
+			anthropic: { id: "anthropic", label: "Claude", keyPref: "apiKey" },
+			openai: { id: "openai", label: "OpenAI", keyPref: "openaiApiKey" },
+		},
+
+		keyFor(model) {
+			return (HighlightMirror.pref(this.provider(model).keyPref) || "").trim();
+		},
+
+		mainModel() {
+			return HighlightMirror.pref("model") || "claude-opus-5-5";
+		},
+
+		/** 다듬기 모델. 그 회사 키가 없으면(한쪽 키만 넣은 경우) 번역 모델로 대신한다 */
+		polishModel() {
+			let model = HighlightMirror.pref("polishModel") || "claude-sonnet-5-5";
+			return this.keyFor(model) ? model : this.mainModel();
+		},
+
+		/** OpenAI는 추론 토큰도 max_output_tokens에 포함되므로 답변 몫 위에 여유를 더한다 */
+		OPENAI_REASONING_ROOM: 25000,
+		OPENAI_MAX_OUTPUT: 128000,
+
+		buildRequest({ system, user, maxTokens, model, effort, apiKey }) {
+			if (this.provider(model).id === "openai") {
+				let body = {
+					model,
+					instructions: system,
+					input: user,
+					max_output_tokens: Math.min(this.OPENAI_MAX_OUTPUT, maxTokens + this.OPENAI_REASONING_ROOM),
+					store: false, // 논문 본문을 OpenAI 응답 보관함에 남기지 않는다
+				};
+				if (effort) body.reasoning = { effort };
+				return {
+					url: HighlightMirror.OPENAI_API_URL,
+					headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
+					body,
+				};
 			}
-			model = model || HighlightMirror.pref("model") || "claude-opus-5-5";
 			let headers = {
 				"Content-Type": "application/json",
 				"x-api-key": apiKey,
@@ -1590,10 +1629,55 @@ ${e.stack || ""}`);
 				headers["anthropic-beta"] = "server-side-fallback-2026-07-01";
 				body.fallbacks = "default";
 			}
+			return { url: HighlightMirror.API_URL, headers, body };
+		},
+
+		readResponse(res, provider) {
+			const refused = (why) => new Error(`${provider.label}가 요청을 거부했습니다 (${why || "unknown"}). 더 작은 구간으로 나누어 다시 시도하세요.`);
+			if (provider.id === "openai") {
+				let parts = (res.output || []).filter(o => o.type === "message").flatMap(o => o.content || []);
+				let refusal = parts.find(c => c.type === "refusal");
+				if (refusal) throw refused(refusal.refusal);
+				if (res.status === "incomplete") {
+					let reason = res.incomplete_details?.reason;
+					if (reason === "content_filter") throw refused(reason);
+					throw new Error(`OpenAI 응답이 중간에 끊겼습니다 (${reason || "unknown"}).`);
+				}
+				if (res.status === "failed") {
+					throw new Error(`OpenAI API 오류: ${res.error?.message || "unknown"}`);
+				}
+				let text = parts.filter(c => c.type === "output_text").map(c => c.text).join("");
+				return { text, model: res.model, usage: res.usage };
+			}
+			if (res.stop_reason === "refusal") throw refused(res.stop_details?.category);
+			let text = (res.content || []).filter(b => b.type === "text").map(b => b.text).join("");
+			return { text, model: res.model, usage: res.usage };
+		},
+
+		/** 오류 응답 본문의 error 객체. responseType이 json이면 responseText를 읽을 때 예외가 나므로 response부터 본다 */
+		errorBody(e) {
+			try {
+				let r = e?.xmlhttp?.response;
+				if (typeof r === "string") r = JSON.parse(r);
+				return r?.error || null;
+			}
+			catch (_) {
+				return null;
+			}
+		},
+
+		async request({ system, user, maxTokens = 16000, model, effort }) {
+			model = model || this.mainModel();
+			let provider = this.provider(model);
+			let apiKey = this.keyFor(model);
+			if (!apiKey) {
+				throw new Error(`${provider.label} API 키가 없습니다. 설정 → Highlight Mirror에서 입력하세요.`);
+			}
+			let { url, headers, body } = this.buildRequest({ system, user, maxTokens, model, effort, apiKey });
 			let xhr;
 			for (let attempt = 0; ; attempt++) {
 				try {
-					xhr = await Zotero.HTTP.request("POST", HighlightMirror.API_URL, {
+					xhr = await Zotero.HTTP.request("POST", url, {
 						headers,
 						body: JSON.stringify(body),
 						responseType: "json",
@@ -1602,33 +1686,29 @@ ${e.stack || ""}`);
 					break;
 				}
 				catch (e) {
+					let err = this.errorBody(e);
 					let delay = this.RETRY_DELAYS[attempt];
-					if (delay !== undefined && this.retryable(e)) {
+					// OpenAI는 잔액 부족도 429로 주는데, 기다려도 풀리지 않으므로 바로 알린다
+					let noCredit = err?.code === "insufficient_quota" || err?.type === "insufficient_quota";
+					if (delay !== undefined && !noCredit && this.retryable(e)) {
 						// 서버가 Retry-After를 주면 그만큼(최대 2분) 기다린다
 						let ra = Number(e.xmlhttp?.getResponseHeader?.("retry-after"));
 						if (ra > 0) delay = Math.min(ra * 1000, 120000);
 						let status = e.status ?? e.xmlhttp?.status ?? "no-status";
-						HighlightMirror.log(`Claude API ${status}, retry ${attempt + 1}/${this.RETRY_DELAYS.length} in ${delay}ms: ${e.message || e}`);
+						HighlightMirror.log(`${provider.label} API ${status}, retry ${attempt + 1}/${this.RETRY_DELAYS.length} in ${delay}ms: ${e.message || e}`);
 						await Zotero.Promise.delay(delay);
 						continue;
 					}
-					let detail = e.xmlhttp?.responseText || e.message || String(e);
-					try { detail = JSON.parse(detail).error?.message || detail; } catch (_) { /* raw */ }
-					throw new Error(`Claude API 오류: ${detail}`);
+					throw new Error(`${provider.label} API 오류: ${err?.message || e.message || String(e)}`);
 				}
 			}
-			let res = xhr.response;
-			if (res.stop_reason === "refusal") {
-				throw new Error(`Claude가 요청을 거부했습니다 (${res.stop_details?.category || "unknown"}). 더 작은 구간으로 나누어 다시 시도하세요.`);
-			}
-			let text = (res.content || []).filter(b => b.type === "text").map(b => b.text).join("");
-			return { text, model: res.model, usage: res.usage };
+			return this.readResponse(xhr.response, provider);
 		},
 
 		parseJSONArray(text) {
 			let s = text.indexOf("[");
 			let e = text.lastIndexOf("]");
-			if (s === -1 || e === -1) throw new Error("Claude 응답에서 JSON 배열을 찾지 못했습니다.");
+			if (s === -1 || e === -1) throw new Error("AI 응답에서 JSON 배열을 찾지 못했습니다.");
 			return JSON.parse(text.slice(s, e + 1));
 		},
 
@@ -1796,9 +1876,9 @@ ${e.stack || ""}`);
 				"Do NOT change, add, delete, reorder or re-translate any character. The only allowed edits are paragraph breaks and ** markers. If a paragraph needs nothing, return it as a single part.",
 				"Output ONLY a JSON array covering every id: [{\"id\":1,\"parts\":[\"…\",\"…\"]}, …]. Escape quotes inside strings.",
 			].join("\n");
-			let model = HighlightMirror.pref("polishModel") || "claude-sonnet-5-5";
+			let model = this.polishModel();
 			let total = texts.reduce((n, t) => n + t.length, 0);
-			let { text, usage } = await this.request({ system, user: numbered, model, maxTokens: Math.min(32000, 4000 + total * 2) });
+			let { text, usage } = await this.request({ system, user: numbered, model, effort: "low", maxTokens: Math.min(32000, 4000 + total * 2) });
 			HighlightMirror.log(`polish usage: ${JSON.stringify(usage)}`);
 			let arr = this.parseJSONArray(text);
 			let out = new Array(texts.length).fill(null);
@@ -1819,7 +1899,7 @@ ${e.stack || ""}`);
 		},
 
 		async ping() {
-			let { text, model } = await this.request({ system: "Reply with the single word OK.", user: "ping", maxTokens: 16 });
+			let { text, model } = await this.request({ system: "Reply with the single word OK.", user: "ping", effort: "low", maxTokens: 16 });
 			return `${model}: ${text.trim()}`;
 		},
 	},
@@ -1977,7 +2057,7 @@ ${e.stack || ""}`);
 					zotero: Zotero.version,
 					windows: menus,
 					model: HM.pref("model"),
-					hasApiKey: !!(HM.pref("apiKey") || "").trim(),
+					hasApiKey: !!HM.claude.keyFor(HM.claude.mainModel()),
 					autoSync: false,
 					readerMenu: !!HM._readerHandler,
 					stateDir: HM.state.dir(),

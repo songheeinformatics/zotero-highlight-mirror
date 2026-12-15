@@ -3,22 +3,28 @@
       id="highlight-mirror-prefs" style="padding: 8px 12px; gap: 12px;">
 
   <groupbox>
-    <label><html:h2 style="margin:4px 0">Claude API</html:h2></label>
+    <label><html:h2 style="margin:4px 0">AI 연결 (Claude / OpenAI)</html:h2></label>
     <html:p style="margin:2px 0 8px; color: var(--fill-secondary);">
-      키는 이 컴퓨터의 Zotero 설정에만 저장되며, 요청은 api.anthropic.com 으로만 전송됩니다.
+      키는 이 컴퓨터의 Zotero 설정에만 저장되며, 요청은 고른 모델의 회사(api.anthropic.com 또는 api.openai.com)로만 전송됩니다. 쓸 모델의 키만 넣으면 됩니다.
     </html:p>
     <hbox align="center" style="gap:8px">
-      <label value="API 키" style="min-width: 7em"/>
+      <label value="Claude API 키" style="min-width: 7em"/>
       <html:input id="hm-apikey" type="password" style="width: 30em"
                   preference="extensions.highlightmirror.apiKey"/>
     </hbox>
     <hbox align="center" style="gap:8px; margin-top:6px">
-      <label value="모델" style="min-width: 7em"/>
+      <label value="OpenAI API 키" style="min-width: 7em"/>
+      <html:input id="hm-openai-apikey" type="password" style="width: 30em"
+                  preference="extensions.highlightmirror.openaiApiKey"/>
+    </hbox>
+    <hbox align="center" style="gap:8px; margin-top:6px">
+      <label value="번역 모델" style="min-width: 7em"/>
       <menulist id="hm-model" preference="extensions.highlightmirror.model" native="true">
         <menupopup>
           <menuitem label="Claude Opus 5.5 (권장)" value="claude-opus-5-5"/>
           <menuitem label="Claude Sonnet 5.5 (빠르고 저렴)" value="claude-sonnet-5-5"/>
           <menuitem label="Claude Haiku 5.5 (가장 저렴)" value="claude-haiku-5-5"/>
+          <menuitem label="GPT-6.2 Sol (OpenAI)" value="gpt-6.2-sol"/>
         </menupopup>
       </menulist>
       <button label="연결 테스트" oncommand="Zotero.HighlightMirror.prefs.testConnection(window)"/>
@@ -68,11 +74,12 @@
           <menuitem label="Claude Sonnet 5.5 (권장)" value="claude-sonnet-5-5"/>
           <menuitem label="Claude Haiku 5.5 (가장 저렴)" value="claude-haiku-5-5"/>
           <menuitem label="Claude Opus 5.5" value="claude-opus-5-5"/>
+          <menuitem label="GPT-6.2 Sol (OpenAI)" value="gpt-6.2-sol"/>
         </menupopup>
       </menulist>
     </hbox>
     <html:p style="margin:6px 0 0; color: var(--fill-secondary);">
-      이미 만든 번역 노트는 아이템 우클릭 → "번역 노트 만들기·다듬기"로 같은 처리를 할 수 있습니다(원래 노트는 상태 폴더에 백업).
+      이미 만든 번역 노트는 아이템 우클릭 → "번역 노트 만들기·다듬기"로 같은 처리를 할 수 있습니다(원래 노트는 상태 폴더에 백업). 다듬기 모델의 키가 없으면 번역 모델로 다듬습니다.
     </html:p>
     <html:p style="margin:6px 0 0; color: var(--fill-secondary);">
       번역은 단락 단위로 요청되며 원문 단락과의 대응표가 함께 저장됩니다. 결과는 사용자의 라이브러리 안에만 저장됩니다(개인 연구용).
