@@ -211,7 +211,12 @@ var HighlightMirror = {
 		translate.setAttribute("label", "번역 노트 만들기·다듬기 (AI)");
 		translate.addEventListener("command", () => this.translateSelected(window));
 
-		menu.append(sep, sync, translate);
+		let pick = doc.createXULElement("menuitem");
+		pick.id = "hm-menu-pages";
+		pick.setAttribute("label", "쪽 골라 번역하기… (AI)");
+		pick.addEventListener("command", () => this.translatePages(window).catch(e => this.log(`translatePages: ${e}`)));
+
+		menu.append(sep, sync, translate, pick);
 		let onShowing = (ev) => { if (ev.target === menu) this.updateMenu(window); };
 		menu.addEventListener("popupshowing", onShowing);
 		window.__hmOnShowing = onShowing;
@@ -245,6 +250,8 @@ var HighlightMirror = {
 		if (!el) return;
 		el.dataset.mode = "";
 		el.setAttribute("label", "번역 노트 만들기·다듬기 (AI)");
+		let pick = window.document.getElementById("hm-menu-pages");
+		if (pick) pick.hidden = true;
 		try {
 			let parents = this.parentsOf(window.ZoteroPane.getSelectedItems());
 			if (this._run && parents.some(p => p.id === this._run.parentID)) {
@@ -253,7 +260,9 @@ var HighlightMirror = {
 				return;
 			}
 			if (parents.length !== 1) return;
+			if (pick) pick.hidden = false;
 			this.unfinishedNote(parents[0]).then((note) => {
+				if (note && pick) pick.hidden = true; // 끝나지 않은 번역부터 이어서 하게 한다
 				if (!note || el.dataset.mode) return;
 				let at = note.getNote().match(/⏳[^<]*?(\d+\/\d+) 구간/);
 				el.setAttribute("label", `이어서 번역하기${at ? ` (${at[1]} 구간까지 완료)` : ""}`);
@@ -308,7 +317,8 @@ ${e.stack || ""}`);
 
 	removeFromWindow(window) {
 		let doc = window.document;
-		for (let id of ["hm-menu-sep", "hm-menu-sync", "hm-menu-translate", "hm-menu-polish", "hm-stop-button"]) {
+		if (doc.getElementById("hm-start")) this._closeStart?.();
+		for (let id of ["hm-menu-sep", "hm-menu-sync", "hm-menu-translate", "hm-menu-pages", "hm-menu-polish", "hm-stop-button"]) {
 			let el = doc.getElementById(id);
 			if (el) el.remove();
 		}
@@ -438,16 +448,363 @@ ${e.stack || ""}`);
 			let raw = [];
 			for (let n of notes) if (!broken.includes(n) && !directNotes.includes(n) && !(await this.isPolished(n))) raw.push(n);
 			if (raw.length) { toPolish.push(...raw); continue; }
-			if (window.confirm(`"${parent.getField("title").slice(0, 60)}"에는 이미 다듬은 번역 노트가 있습니다. 새로 하나 더 번역할까요?`)) {
+			if (window.confirm(`"${parent.getField("title").slice(0, 60)}"에는 이미 번역 노트가 있습니다. 새로 하나 더 번역할까요? (쪽 범위는 다음 창에서 고릅니다)`)) {
 				toTranslate.push(parent);
 			}
 		}
 		if (toPolish.length) await this.polishNotes(toPolish);
-		for (let parent of toTranslate) {
+		await this.startTranslations(window, toTranslate.map(parent => ({ parent, resume: toResume.has(parent) })));
+	},
+
+	// ---- 번역 시작 창: 쪽 범위 · 빠른 번역 · 예상 시간과 비용
+	/**
+	 * "45-80, 120" 같은 쪽 범위를 읽는다(PDF 파일의 쪽 순서, 1부터).
+	 * @returns {{pages: Set<number>|null, text: string}} pages는 0부터 센 쪽, null이면 전체
+	 */
+	parseRange(text, total) {
+		let s = String(text || "").normalize("NFKC").replace(/쪽|페이지|pp?\./gi, "").replace(/[~–—−〜]/g, "-").trim();
+		if (!s) return { pages: null, text: "" };
+		let pages = new Set();
+		for (let part of s.split(",").map(x => x.trim()).filter(Boolean)) {
+			let m = part.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+			if (!m) throw new Error(`"${part}"을(를) 읽을 수 없습니다. 45-80 또는 1-20, 45-80처럼 적어 주세요.`);
+			let a = Number(m[1]), b = Number(m[2] || m[1]);
+			if (a > b) [a, b] = [b, a];
+			if (a < 1 || b > total) throw new Error(`이 PDF는 1~${total}쪽까지 있습니다.`);
+			for (let i = a; i <= b; i++) pages.add(i - 1);
+		}
+		if (!pages.size) throw new Error("쪽 번호를 적어 주세요. 예: 45-80");
+		if (pages.size === total) return { pages: null, text: "" };
+		let list = [...pages].sort((a, b) => a - b);
+		let out = [];
+		for (let i = 0; i < list.length; i++) {
+			let from = list[i];
+			while (list[i + 1] === list[i] + 1) i++;
+			out.push(from === list[i] ? `${from + 1}` : `${from + 1}-${list[i] + 1}`);
+		}
+		return { pages, text: out.join(", ") };
+	},
+
+	chunksFor(pages, range) {
+		let { pages: only } = this.parseRange(range, pages.length);
+		return this.pdfText.chunkParagraphs(this.pdfText.toParagraphs(pages, only), 3500);
+	},
+
+	/** 100만 토큰당 달러 [입력, 출력]. 2026-12 공식 가격 */
+	PRICES: {
+		"gpt-6.2-sol": [2, 10],
+		"claude-opus-5-5": [4, 20],
+		"claude-sonnet-5-5": [2, 10],
+		"claude-haiku-5-5": [0.1, 0.5],
+	},
+
+	/**
+	 * 기록이 없을 때 쓰는 대략값: 원문 1자당 출력 토큰(생각 포함) 보통/빠른 번역/다듬기, 초당 출력 토큰.
+	 * Sol은 실제 논문 한 편(6만 4천 자, 2구간 동시, 12분)에 맞췄고 나머지는 어림값이다.
+	 */
+	GUESS: {
+		"gpt-6.2-sol": { out: 1.1, fast: 0.6, polish: 0.5, tps: 70 },
+		"claude-opus-5-5": { out: 1.2, fast: 0.9, polish: 0.85, tps: 60 },
+		"claude-sonnet-5-5": { out: 1.6, fast: 0.95, polish: 0.85, tps: 80 },
+		"claude-haiku-5-5": { out: 1.3, fast: 0.9, polish: 0.85, tps: 150 },
+	},
+
+	priceOf(model) {
+		let k = Object.keys(this.PRICES).find(x => String(model || "").startsWith(x));
+		return k ? this.PRICES[k] : null;
+	},
+
+	/** 응답 하나의 비용(달러). 가격을 모르는 모델이면 NaN */
+	costOf(model, usage) {
+		let price = this.priceOf(model);
+		if (!price || !usage) return NaN;
+		let input = (usage.input_tokens || 0) + (usage.cache_creation_input_tokens || 0) + (usage.cache_read_input_tokens || 0);
+		return (input * price[0] + (usage.output_tokens || 0) * price[1]) / 1e6;
+	},
+
+	/** 기록을 나누는 기준: 시간과 비용을 바꾸는 설정 조합 */
+	statsKey(fast) {
+		return [this.claude.mainModel(), fast ? "fast" : "normal", this.pref("polish") ? this.claude.polishModel() : "nopolish"].join("|");
+	},
+
+	statsFile() {
+		return this.paths.join(this.state.dir(), "speed.json");
+	},
+
+	/** 끝난 구간의 실제 시간·비용을 모은다(이 컴퓨터에만 저장, 글 내용은 담지 않는다) */
+	async recordStats(key, { chars, ms, cost }) {
+		if (!(chars > 0) || !(ms > 0) || ms > 900000 || !Number.isFinite(cost)) return; // 절전 등으로 튄 값은 버린다
+		this._statsChain = (this._statsChain || Promise.resolve()).then(async () => {
+			let all = await this.state.readJSON(this.statsFile(), {});
+			let s = all[key] || { n: 0, chars: 0, ms: 0, cost: 0 };
+			if (s.chars > 400000) for (let k of ["chars", "ms", "cost"]) s[k] /= 2; // 최근 기록에 더 무게를 둔다
+			s.n++; s.chars += chars; s.ms += ms; s.cost += cost;
+			all[key] = s;
+			await this.state.writeJSONSafe(this.statsFile(), all);
+		}).catch(e => this.log(`recordStats: ${e}`));
+		return this._statsChain;
+	},
+
+	/**
+	 * @param {number[]} sizes 번역할 구간들의 원문 글자 수
+	 * @returns {{minutes:[number,number], cost:[number,number]|null, measured:boolean}}
+	 */
+	estimate(sizes, fast, stats) {
+		let chars = sizes.reduce((a, b) => a + b, 0);
+		let width = Math.max(1, Math.min(8, Number(this.pref("concurrency")) || 4, sizes.length || 1));
+		const guess = (isFast) => {
+			let main = this.claude.mainModel(), pol = this.pref("polish") ? this.claude.polishModel() : null;
+			let g = this.GUESS[main] || this.GUESS["claude-opus-5-5"], gp = this.GUESS[pol] || this.GUESS["claude-sonnet-5-5"];
+			let out = chars * (isFast ? g.fast : g.out);
+			let ms = (out / g.tps) * 1000;
+			let cost = this.costOf(main, { input_tokens: sizes.length * 1900 + chars * 0.3, output_tokens: out });
+			if (pol) {
+				ms += ((chars * gp.polish) / gp.tps) * 1000;
+				cost += this.costOf(pol, { input_tokens: sizes.length * 700 + chars * gp.polish, output_tokens: chars * gp.polish });
+			}
+			return { ms, cost };
+		};
+		const past = (isFast) => {
+			let s = stats?.[this.statsKey(isFast)];
+			return s && s.n >= 5 ? { ms: (s.ms / s.chars) * chars, cost: (s.cost / s.chars) * chars } : null;
+		};
+		let { ms, cost } = guess(fast);
+		let lo = 0.6, hi = 1.7, measured = false;
+		let own = past(fast), other = own ? null : past(!fast);
+		if (own) [ms, cost, lo, hi, measured] = [own.ms, own.cost, 0.8, 1.3, true];
+		else if (other) {
+			// 보통/빠른 번역 중 한쪽 기록만 있으면 어림 비율로 환산한다
+			let g = guess(!fast);
+			[ms, cost, lo, hi] = [other.ms * (ms / g.ms), other.cost * (cost / g.cost), 0.7, 1.5];
+		}
+		let min = ms / width / 60000;
+		return { minutes: [min * lo, min * hi], cost: Number.isFinite(cost) ? [cost * lo, cost * hi] : null, measured };
+	},
+
+	estimateText({ minutes, cost }) {
+		const time = (m) => {
+			m = Math.max(1, m < 10 ? Math.round(m) : Math.round(m / 5) * 5);
+			return m < 60 ? `${m}분` : `${Math.floor(m / 60)}시간${m % 60 ? ` ${m % 60}분` : ""}`;
+		};
+		const usd = (c) => (c < 0.01 ? "$0.01" : c < 10 ? `$${c.toFixed(2)}` : `$${Math.round(c)}`);
+		const span = (f, [a, b]) => (f(a) === f(b) ? f(a) : `${f(a)}~${f(b)}`.replace(/^(\d+)분~(\d+분)$/, "$1~$2"));
+		return `약 ${span(time, minutes)}${cost ? ` · 약 ${span(usd, cost)}` : ""}`;
+	},
+
+	/** 이어서 할 때 남은 구간들. 작업 파일이 없으면(0.6.x) 노트의 진행 표시로 어림한다 */
+	async remainingChunks(parent, chunks) {
+		let job = await this.loadJob(parent);
+		if (job && job.total === chunks.length) {
+			return chunks.filter((_, i) => (i >= job.next && !job.pending[i]) || job.failed.includes(i));
+		}
+		let note = await this.unfinishedNote(parent);
+		let m = note && note.getNote().match(/⏳[^<]*?(\d+)\/(\d+) 구간/);
+		return m ? chunks.slice(Math.round((chunks.length * m[1]) / m[2])) : chunks;
+	},
+
+	/** 이어서 할 작업의 쪽 범위. 작업 파일이 지워졌어도 대응표에서 되찾는다 */
+	async savedRange(parent) {
+		let job = await this.loadJob(parent);
+		if (job) return job.range || "";
+		let note = await this.unfinishedNote(parent);
+		return (note && (await this.state.loadMapping(note))?.range) || "";
+	},
+
+	/**
+	 * 번역 시작 창을 띄운다. 쪽 범위는 새로 번역하는 논문 하나일 때만 고를 수 있다.
+	 * @param {Array<{parent, resume:boolean}>} targets
+	 * @returns {Promise<{range:string, fast:boolean}|null>} 취소하면 null
+	 */
+	askStart(window, targets) {
+		let doc = window.document;
+		if (doc.getElementById("hm-start")) return Promise.resolve(null);
+		const H = (tag, css, text) => {
+			let el = doc.createElementNS("http://www.w3.org/1999/xhtml", tag);
+			if (css) el.style.cssText = css;
+			if (text) el.textContent = text;
+			return el;
+		};
+		let single = targets.length === 1 ? targets[0] : null;
+		let canPick = !!single && !single.resume;
+		let resume = targets.every(t => t.resume);
+		const DIM = "color: var(--fill-secondary, GrayText); font-size: 12px; line-height: 1.5;";
+
+		let back = H("div", "position: fixed; inset: 0; z-index: 2147483000; display: flex; align-items: center; justify-content: center; background: rgba(0,0,0,.35); -moz-window-dragging: no-drag;");
+		back.id = "hm-start";
+		let box = H("div", "box-sizing: border-box; width: 440px; max-width: 92vw; padding: 20px 22px; border-radius: 10px; background: var(--material-background, Canvas); color: var(--fill-primary, CanvasText); box-shadow: 0 10px 40px rgba(0,0,0,.35); font-size: 13px; line-height: 1.5; display: flex; flex-direction: column; gap: 12px;");
+		box.setAttribute("role", "dialog");
+		box.setAttribute("aria-modal", "true");
+		box.setAttribute("aria-labelledby", "hm-start-title");
+		back.append(box);
+
+		let head = H("div");
+		let h = H("div", "font-size: 16px; font-weight: 600;", resume ? "이어서 번역하기" : "번역하기");
+		h.id = "hm-start-title";
+		let name = single ? single.parent.getField("title") : `${targets.length}편`;
+		head.append(h, H("div", DIM + " overflow: hidden; text-overflow: ellipsis; white-space: nowrap;", name));
+		box.append(head);
+
+		let input = null, hint = null;
+		if (canPick) {
+			let row = H("div", "display: flex; flex-direction: column; gap: 4px;");
+			let label = H("label", "font-weight: 600;", "번역할 쪽");
+			label.setAttribute("for", "hm-start-range");
+			input = H("input", "box-sizing: border-box; width: 100%; padding: 6px 8px; font-size: 13px;");
+			input.id = "hm-start-range";
+			input.type = "text";
+			input.placeholder = "비워 두면 전체. 예: 45-80";
+			hint = H("div", DIM, "");
+			hint.id = "hm-start-hint";
+			row.append(label, input, hint);
+			box.append(row);
+		}
+
+		let fastRow = H("label", "display: flex; gap: 8px; align-items: flex-start;");
+		let fast = H("input", "margin: 3px 0 0;");
+		fast.type = "checkbox";
+		fast.id = "hm-start-fast";
+		fast.checked = !!this.pref("fast");
+		let fastText = H("span");
+		fastText.append(H("span", "font-weight: 600;", "빠른 번역"), H("div", DIM, "AI가 생각하는 양을 줄여 시간과 비용을 아낍니다. 어려운 문장은 번역이 조금 거칠 수 있습니다."));
+		fastRow.append(fast, fastText);
+		box.append(fastRow);
+
+		let est = H("div", "padding: 10px 12px; border-radius: 8px; background: var(--fill-quinary, rgba(127,127,127,.12));");
+		let estMain = H("div", "font-size: 15px; font-weight: 600;", "PDF를 읽는 중…");
+		estMain.id = "hm-start-estimate";
+		let estSub = H("div", DIM, "");
+		est.setAttribute("aria-live", "polite");
+		est.append(estMain, estSub);
+		box.append(est);
+
+		let buttons = H("div", "display: flex; justify-content: flex-end; gap: 8px;");
+		let cancel = H("button", "padding: 5px 14px; font-size: 13px;", "취소");
+		cancel.id = "hm-start-cancel";
+		let ok = H("button", "padding: 5px 14px; font-size: 13px; font-weight: 600; border: none; border-radius: 5px; background: #2563c9; color: #fff;", resume ? "이어서 번역" : "번역 시작");
+		ok.id = "hm-start-ok";
+		buttons.append(cancel, ok);
+		box.append(buttons);
+
+		return new Promise((resolve) => {
+			let items = null, stats = {}, range = "", timer = null, closed = false;
+			const enable = (on) => { ok.disabled = !on; ok.style.opacity = on ? "1" : ".45"; };
+			const close = (value) => {
+				if (closed) return;
+				closed = true;
+				window.clearTimeout(timer);
+				window.removeEventListener("keydown", onKey, true);
+				back.remove();
+				resolve(value);
+			};
+			this._closeStart = () => close(null); // 플러그인이 꺼질 때
+			const problem = (msg) => { estMain.textContent = msg; estSub.textContent = ""; enable(false); };
+			const refresh = () => {
+				if (!items || closed) return;
+				try {
+					let sizes = [], pageCount = 0;
+					if (canPick) {
+						let pages = items[0].pages;
+						let r = this.parseRange(input.value, pages.length);
+						range = r.text;
+						pageCount = r.pages ? r.pages.size : pages.length;
+						items[0].todo = this.chunksFor(pages, range);
+						let at = r.pages ? Math.min(...r.pages) : -1;
+						let first = at >= 0 ? pages[at].text.replace(/\s+/g, " ").trim().slice(0, 60) : "";
+						let printed = at >= 0 && pages[at].label !== String(at + 1) ? ` (인쇄된 번호 ${pages[at].label})` : "";
+						hint.textContent = at < 0
+							? `전체 ${pages.length}쪽. 책에 인쇄된 번호가 아니라 PDF 파일의 쪽 순서로 적습니다.`
+							: `${at + 1}쪽${printed} 첫 부분: ${first || "(글자 없음)"}…`;
+					}
+					for (let it of items) sizes.push(...it.todo.map(c => c.reduce((n, p) => n + p.text.length, 0)));
+					if (!sizes.length) {
+						problem("번역할 글자를 찾지 못했습니다");
+						estSub.textContent = "스캔한 PDF라면 먼저 OCR(문자 인식)을 해 주세요.";
+						return;
+					}
+					let e = this.estimate(sizes, fast.checked, stats);
+					estMain.textContent = this.estimateText(e);
+					let model = this.claude.mainModel();
+					estSub.textContent = `${resume ? "남은 " : ""}${pageCount ? `${pageCount}쪽, ` : ""}${sizes.length}구간 · ${model}${e.cost ? "" : " (가격 정보 없음)"}. `
+						+ (e.measured ? "이 컴퓨터에서 번역한 기록으로 계산했습니다." : "대략 계산한 값입니다. 번역할수록 정확해집니다.");
+					enable(true);
+				}
+				catch (err) { problem(String(err.message || err)); }
+			};
+			const submit = () => {
+				window.clearTimeout(timer);
+				refresh(); // 막 고친 쪽 범위를 반영
+				if (ok.disabled || !items) return;
+				this.setPref("fast", fast.checked);
+				close({ range, fast: fast.checked });
+			};
+			const onKey = (ev) => {
+				if (ev.key === "Escape") close(null);
+				else if (ev.key === "Enter" && ev.target !== cancel && !ev.isComposing) submit();
+				else if (ev.key === "Tab") {
+					let order = [input, fast, cancel, ok].filter(x => x && !x.disabled);
+					let i = order.indexOf(doc.activeElement);
+					order[(i + (ev.shiftKey ? -1 : 1) + order.length) % order.length].focus();
+				}
+				else { ev.stopPropagation(); return; } // 조테로 단축키가 뒤에서 눌리지 않게
+				ev.preventDefault();
+				ev.stopPropagation();
+			};
+			window.addEventListener("keydown", onKey, true);
+			cancel.addEventListener("click", () => close(null));
+			ok.addEventListener("click", submit);
+			fast.addEventListener("change", refresh);
+			input?.addEventListener("input", () => {
+				window.clearTimeout(timer);
+				timer = window.setTimeout(refresh, 300);
+			});
+			enable(false);
+			doc.documentElement.append(back);
+			(input || ok).focus();
+
+			(async () => {
+				let list = [];
+				for (let t of targets) {
+					let pdf = await this.findPDF(t.parent);
+					if (!pdf) {
+						if (single) throw new Error("이 항목에 PDF 첨부가 없습니다.");
+						continue; // 여러 편이면 있는 것만
+					}
+					let pages = await this.pdfText.getPages(pdf);
+					let chunks = this.chunksFor(pages, t.resume ? await this.savedRange(t.parent) : "");
+					list.push({ pages, todo: t.resume ? await this.remainingChunks(t.parent, chunks) : chunks });
+				}
+				if (!list.length) throw new Error("PDF 첨부가 없습니다.");
+				stats = await this.state.readJSON(this.statsFile(), {});
+				items = list;
+				refresh();
+			})().catch((e) => {
+				this.log(`askStart: ${e}`);
+				if (!closed) problem(String(e.message || e));
+			});
+		});
+	},
+
+	/** 우클릭 → 쪽 골라 번역하기: 이미 번역 노트가 있어도 다른 쪽을 새 노트로 번역한다 */
+	async translatePages(window) {
+		let [parent] = this.parentsOf(window.ZoteroPane.getSelectedItems());
+		if (!parent) return;
+		if (this._run?.parentID === parent.id || await this.unfinishedNote(parent)) {
+			this.notify("끝나지 않은 번역이 있습니다", "먼저 \"이어서 번역하기\"로 끝내거나, 그 노트를 지운 뒤 다시 하세요.");
+			return;
+		}
+		await this.startTranslations(window, [{ parent, resume: false }]);
+	},
+
+	/** 시작 창에서 확인을 받고 차례로 번역한다 */
+	async startTranslations(window, targets) {
+		if (!targets.length) return;
+		let opts = await this.askStart(window, targets);
+		if (!opts) return;
+		for (let { parent, resume } of targets) {
 			try {
-				let res = await this.translateItem(parent, { resume: toResume.has(parent) });
+				let res = await this.translateItem(parent, { resume, ...opts });
 				if (res.status === "nomatch" && window.confirm(`"${parent.getField("title").slice(0, 60)}"의 번역을 이어 붙일 자리를 찾지 못했습니다(PDF가 바뀌었을 수 있습니다). 처음부터 새로 번역할까요? (기존 노트는 그대로 둡니다)`)) {
-					res = await this.translateItem(parent);
+					res = await this.translateItem(parent, opts);
 				}
 				if (res.status === "stopped" || res.status === "skipped") break;
 			}
@@ -733,21 +1090,22 @@ ${e.stack || ""}`);
 	},
 
 	/** 새 번역 노트(n부)를 만든다 */
-	async createPart(parent, n, msg) {
+	async createPart(parent, n, msg, range = "") {
+		let mark = range ? `[${range}쪽] ` : ""; // 노트 목록에서 어느 쪽 번역인지 보이게 맨 앞에 둔다
 		let lang = this.pref("targetLang") || "한국어";
 		let title = parent.getField("title");
 		let head;
 		if (n === 1) {
 			let meta = this.paperMeta(parent);
 			head = [
-				`<p><em>Highlight Mirror가 ${this.claude.provider(this.claude.mainModel()).label} API로 만든 개인 연구용 번역입니다. 하이라이트하면 원문 PDF에 같은 자리로 주석이 달립니다.</em></p>`,
-				`<p>${this.escape(meta.authors ? meta.authors + " " : "")}${meta.year ? `(${meta.year}) ` : ""}“${this.escape(title)}” 전문 ${lang} 번역. 원문의 절 구성·표·그림·목록·인용을 유지하고, 인용문헌의 저자명과 서지정보는 원문 표기를 둔다.</p>`,
+				`<p><em>${mark}Highlight Mirror가 ${this.claude.provider(this.claude.mainModel()).label} API로 만든 개인 연구용 번역입니다. 하이라이트하면 원문 PDF에 같은 자리로 주석이 달립니다.</em></p>`,
+				`<p>${this.escape(meta.authors ? meta.authors + " " : "")}${meta.year ? `(${meta.year}) ` : ""}“${this.escape(title)}” ${range ? `PDF ${range}쪽` : "전문"} ${lang} 번역. 원문의 절 구성·표·그림·목록·인용을 유지하고, 인용문헌의 저자명과 서지정보는 원문 표기를 둔다.</p>`,
 			];
 			if (meta.journal) head.push(`<p>게재지: ${this.escape(meta.journal)}${meta.year ? ` (${meta.year})` : ""}</p>`);
 			if (meta.doi) head.push(`<p>DOI: <a href="https://doi.org/${this.escape(meta.doi)}">https://doi.org/${this.escape(meta.doi)}</a></p>`);
 		}
 		else {
-			head = [`<p><em>${n}부 — “${this.escape(title)}” ${lang} 번역 (${n - 1}부에서 이어짐)</em></p>`];
+			head = [`<p><em>${mark}${n}부 — “${this.escape(title)}” ${lang} 번역 (${n - 1}부에서 이어짐)</em></p>`];
 		}
 		let note = new Zotero.Item("note");
 		note.libraryID = parent.libraryID;
@@ -796,7 +1154,18 @@ ${e.stack || ""}`);
 	 */
 	async adoptJob(parent, pdf, chunks, sig) {
 		let job = await this.loadJob(parent);
-		if (job && job.sig === sig && job.total === chunks.length && job.pdfKey === pdf.key) return job;
+		if (job && job.sig === sig && job.total === chunks.length && job.pdfKey === pdf.key) {
+			// 노트는 저장됐는데 대응표가 저장되기 전에 꺼졌으면 그 구간이 두 번 들어가므로 걷어 낸다
+			let last = this.noteByKey(parent, job.parts[job.parts.length - 1]);
+			let map = await this.state.loadMapping(last);
+			let { root } = this.parseNote(last.getNote());
+			this.stripProgress(root);
+			if (map && await this.trimBeyondMap(last, root, map)) {
+				last.setNote(this.rootHTML(root) + "\n" + this.progressHTML(`이어서 번역하는 중… ${job.next}/${job.total} 구간 완료`));
+				await last.saveTx();
+			}
+			return job;
+		}
 
 		let note = await this.unfinishedNote(parent);
 		if (!note) return null;
@@ -832,8 +1201,41 @@ ${e.stack || ""}`);
 			failed.push(i);
 		});
 		if (m.complete && !failed.length) return null;
-		// 대응표보다 뒤에 있는 블록 제거(끊기는 순간 노트에만 적힌 것)
-		for (let el of leaves.slice(headBlocks + entries.length)) {
+		await this.trimBeyondMap(note, root, m); // 끊기는 순간 노트에만 적힌 것
+		m.complete = false;
+		note.setNote(this.rootHTML(root) + "\n" + this.progressHTML(`이어서 번역하는 중… ${next}/${chunks.length} 구간 완료`));
+		await note.saveTx();
+		await this.state.saveMapping(note, m);
+		this.log(`adopted unfinished note ${note.key}: next=${next}/${chunks.length}, failed=[${failed.map(i => i + 1)}]`);
+		return { version: 1, pdfKey: pdf.key, sig, total: chunks.length, next, failed, pending: {}, raw: {}, parts: [note.key], polishFailed: false };
+	},
+
+	/**
+	 * 대응표의 마지막 블록보다 뒤에 있는 블록을 지운다(대응표에 없는 것은 다시 번역해 붙인다).
+	 * 읽는 중에 문단을 나누거나 지웠을 수 있으므로 개수가 아니라 마지막 블록의 글로 자리를 찾고,
+	 * 못 찾으면 건드리지 않는다. 사용자가 끝에 적은 글일 수도 있어 지우기 전에 노트를 백업한다.
+	 * @returns {Promise<boolean>} 지웠는가
+	 */
+	async trimBeyondMap(note, root, map) {
+		let leaves = this.leavesOf(root);
+		let entries = map.paragraphs || [];
+		let end = map.headBlocks ?? 2;
+		if (entries.length) {
+			let hashes = leaves.map(el => this.hash(this.noteParser.normalize(el.textContent)));
+			const find = (n) => { // 마지막 n개가 나란히 있는 곳(짧은 표 칸이 우연히 같은 경우를 피한다)
+				let want = entries.slice(-n).map(en => en.koHash);
+				for (let i = leaves.length - n; i >= 0; i--) if (want.every((h, k) => hashes[i + k] === h)) return i + n;
+				return -1;
+			};
+			end = find(Math.min(3, entries.length));
+			if (end < 0) end = find(1);
+			if (end < 0) return false;
+		}
+		let extra = leaves.slice(end).filter(el => el.textContent.trim());
+		if (!extra.length) return false;
+		let stamp = new Date().toISOString().replace(/[:.]/g, "-");
+		await this.io.writeUTF8(this.paths.join(this.state.dir(), `backup-${note.libraryID}-${note.key}-${stamp}.html`), note.getNote());
+		for (let el of extra) {
 			let up = el.parentElement;
 			el.remove();
 			while (up && up !== root && !up.textContent.trim()) {
@@ -842,12 +1244,8 @@ ${e.stack || ""}`);
 				up = q;
 			}
 		}
-		m.complete = false;
-		note.setNote(this.rootHTML(root) + "\n" + this.progressHTML(`이어서 번역하는 중… ${next}/${chunks.length} 구간 완료`));
-		await note.saveTx();
-		await this.state.saveMapping(note, m);
-		this.log(`adopted unfinished note ${note.key}: next=${next}/${chunks.length}, failed=[${failed.map(i => i + 1)}]`);
-		return { version: 1, pdfKey: pdf.key, sig, total: chunks.length, next, failed, pending: {}, raw: {}, parts: [note.key], polishFailed: false };
+		this.log(`trimmed ${extra.length} block(s) not in the map from note ${note.key}`);
+		return true;
 	},
 
 	/** 대응표 항목의 원문 첫 단어들이 어느 구간의 것인지. 여러 곳이면 앞쪽(빠뜨리는 것보다 겹치는 편이 낫다) */
@@ -898,7 +1296,7 @@ ${e.stack || ""}`);
 		return min >= 60 ? `, 약 ${Math.floor(min / 60)}시간 ${min % 60}분 남음` : `, 약 ${min}분 남음`;
 	},
 
-	async _translateItem(parent, { pages, resume = false } = {}) {
+	async _translateItem(parent, { pages, resume = false, range = "", fast } = {}) {
 		let pdf = await this.findPDF(parent);
 		if (!pdf) {
 			this.notify("PDF 없음", "선택한 아이템에 PDF 첨부가 없습니다.");
@@ -910,9 +1308,10 @@ ${e.stack || ""}`);
 		let pw = null;
 		try {
 			// 1) 노트를 먼저 만들어 바로 보이게 한다(이어서 할 때는 있던 노트를 쓴다)
-			let first = resume ? null : await this.createPart(parent, 1, "원문 PDF 텍스트를 읽는 중…");
+			if (resume) range = await this.savedRange(parent);
+			let first = resume ? null : await this.createPart(parent, 1, "원문 PDF 텍스트를 읽는 중…", range);
 			pages = pages || await this.pdfText.getPages(pdf);
-			let chunks = this.pdfText.chunkParagraphs(this.pdfText.toParagraphs(pages), 3500);
+			let chunks = this.chunksFor(pages, range);
 			let sig = this.hash(chunks.map(c => c.map(p => p.text).join("\n")).join("\n\n"));
 			if (run.dead) return { status: "stopped" };
 			if (!chunks.length) {
@@ -926,8 +1325,11 @@ ${e.stack || ""}`);
 			}
 			else {
 				job = { version: 1, pdfKey: pdf.key, sig, total: chunks.length, next: 0, failed: [], pending: {}, raw: {}, parts: [first.note.key], polishFailed: false };
-				await this.state.saveMapping(first.note, { pdfKey: pdf.key, headBlocks: first.headBlocks, paragraphs: [], complete: false });
+				await this.state.saveMapping(first.note, { pdfKey: pdf.key, headBlocks: first.headBlocks, paragraphs: [], complete: false, range });
 			}
+			job.range = range;
+			run.fast = job.fast = !!(fast ?? job.fast ?? this.pref("fast"));
+			run.statsKey = this.statsKey(run.fast);
 			await this.saveJob(parent, job);
 			run.total = job.total;
 			run.done = job.next + Object.keys(job.pending).length;
@@ -964,7 +1366,19 @@ ${e.stack || ""}`);
 	},
 
 	/** 구간 하나: 번역 → 재검수 → 다듬기. 도중에 멈추면 1차 번역을 job.raw에 남겨 다음에 거기서 잇는다 */
-	async translateOne(i, job, chunks, run, { lang, title }) {
+	async translateOne(i, job, chunks, run, opts) {
+		// 이 구간의 요청 비용만 따로 세는 얇은 사본(stop·cancels 등은 원래 run을 그대로 본다)
+		let meter = Object.assign(Object.create(run), { cost: 0 });
+		let began = Date.now();
+		let whole = !job.raw[i];
+		let blocks = await this._translateOne(i, job, chunks, meter, opts);
+		if (whole && !run.dead) {
+			await this.recordStats(run.statsKey, { chars: chunks[i].reduce((n, p) => n + p.text.length, 0), ms: Date.now() - began, cost: meter.cost });
+		}
+		return blocks;
+	},
+
+	async _translateOne(i, job, chunks, run, { lang, title }) {
 		let ctx = this.pdfText.chunkContext(chunks, i);
 		let blocks = job.raw[i];
 		if (!blocks) {
@@ -1105,8 +1519,8 @@ ${e.stack || ""}`);
 					let n = job.parts.length + 1;
 					cur.map.complete = true;
 					await store(cur, `<p><em>➡ ${n}부 노트로 이어집니다.</em></p>`);
-					let part = await this.createPart(parent, n, "번역 중…");
-					await this.state.saveMapping(part.note, { pdfKey: job.pdfKey, headBlocks: part.headBlocks, paragraphs: [], complete: false });
+					let part = await this.createPart(parent, n, "번역 중…", job.range);
+					await this.state.saveMapping(part.note, { pdfKey: job.pdfKey, headBlocks: part.headBlocks, paragraphs: [], complete: false, range: job.range || "" });
 					job.parts.push(part.note.key);
 					await this.saveJob(parent, job);
 					cur = await open();
@@ -1632,9 +2046,9 @@ ${e.stack || ""}`);
 		 * 페이지 텍스트를 단락으로 쪼갠다(문장 끝 + 짧은 줄 휴리스틱).
 		 * 페이지 끝에서 문장이 안 끝났으면 버퍼를 다음 페이지로 넘겨 한 문장이 두 조각으로 갈라지지 않게 한다
 		 * (갈라지면 구간 경계에 걸렸을 때 Claude가 반쪽 문장을 받아 앞뒤를 지어낸다).
-		 * 단락의 page는 시작한 페이지다.
+		 * 단락의 page는 시작한 페이지다. only(0부터 센 쪽 번호 Set)를 주면 그 쪽만 쪼갠다.
 		 */
-		toParagraphs(pages) {
+		toParagraphs(pages, only = null) {
 			let paras = [];
 			let asides = []; // 페이지 아래 각주·저자 소개·저작권 줄 — 본문 흐름에서 빼서 뒤에 모은다
 			let { drop, norm } = this.runningLines(pages);
@@ -1653,6 +2067,10 @@ ${e.stack || ""}`);
 				bufPage = pageIndex;
 			};
 			for (let p of pages) {
+				if (only && !only.has(p.index)) { // 고르지 않은 쪽(머리글·글자 크기 판단에는 전체 쪽을 쓴다)
+					flush(p.index);
+					continue;
+				}
 				if (this.isCoverPage(p)) continue;
 				let meta = this.pageLines(p);
 				let zone = this.layoutZones(meta, B);
@@ -2076,6 +2494,7 @@ ${e.stack || ""}`);
 				system,
 				messages: [{ role: "user", content: user }],
 			};
+			if (effort) body.output_config = { effort };
 			if (this.modelSupportsFallback(model)) {
 				// 안전 분류기가 거부하면 같은 요청을 다른 모델로 서버에서 재시도
 				headers["anthropic-beta"] = "server-side-fallback-2026-07-01";
@@ -2172,7 +2591,9 @@ ${e.stack || ""}`);
 					if (cancel) run.cancels.delete(cancel);
 				}
 			}
-			return this.readResponse(xhr.response, provider);
+			let res = xhr.response;
+			if (run) run.cost += HighlightMirror.costOf(res?.model || model, res?.usage);
+			return this.readResponse(res, provider);
 		},
 
 		parseJSONArray(text) {
@@ -2267,7 +2688,7 @@ ${e.stack || ""}`);
 				"- Never output anything before or after the JSON array. Escape quotes inside strings. No HTML or Markdown other than ** for bold.",
 			].join("\n");
 			let user = `Paper: ${title}\n\n${context}FRAGMENTS TO TRANSLATE:\n${numbered}`;
-			let { text, usage } = await this.request({ system, user, run, maxTokens: 24000 });
+			let { text, usage } = await this.request({ system, user, run, effort: run?.fast ? "low" : undefined, maxTokens: 24000 });
 			HighlightMirror.log(`translate usage: ${JSON.stringify(usage)}`);
 			return this.attachSources(this.parseJSONArray(text), paras);
 		},
@@ -2312,7 +2733,7 @@ ${e.stack || ""}`);
 				"Output ONLY the complete corrected JSON array of ALL blocks in reading order (not just the changed ones). Escape quotes inside strings.",
 			].join("\n");
 			let user = `Paper: ${title}\n\n${context}SOURCE FRAGMENTS:\n${numbered}\n\nCURRENT BLOCKS:\n${current}\n\nDETECTED ISSUES:\n${issues}`;
-			let { text, usage } = await this.request({ system, user, run, maxTokens: 24000 });
+			let { text, usage } = await this.request({ system, user, run, effort: run?.fast ? "low" : undefined, maxTokens: 24000 });
 			HighlightMirror.log(`recheck usage: ${JSON.stringify(usage)}`);
 			let arr = this.parseJSONArray(text).filter(b => b && typeof b === "object");
 			const size = (bs) => bs.reduce((n, b) => n + JSON.stringify(b).length, 0);
@@ -2348,7 +2769,7 @@ ${e.stack || ""}`);
 			].join("\n");
 			let model = this.polishModel();
 			let total = texts.reduce((n, t) => n + t.length, 0);
-			let { text, usage } = await this.request({ system, user: numbered, model, run, effort: "low", maxTokens: Math.min(32000, 4000 + total * 2) });
+			let { text, usage } = await this.request({ system, user: numbered, model, run, effort: run?.fast || this.provider(model).id === "openai" ? "low" : undefined, maxTokens: Math.min(32000, 4000 + total * 2) });
 			HighlightMirror.log(`polish usage: ${JSON.stringify(usage)}`);
 			let arr = this.parseJSONArray(text);
 			let out = new Array(texts.length).fill(null);
@@ -2460,7 +2881,7 @@ ${e.stack || ""}`);
 	 *   GET  /highlight-mirror/locate?item=<PDF key>&q=<원문 구절>        (드라이런: 좌표만 계산)
 	 *   GET  /highlight-mirror/highlights?note=<note key>                 (노트에서 뽑은 하이라이트)
 	 *   POST /highlight-mirror/sync      {"note": "<note key>"}            (실제 주석 생성)
-	 *   POST /highlight-mirror/translate {"item": "<parent key>"}          (번역 노트 생성)
+	 *   POST /highlight-mirror/translate {"item": "<parent key>", "range": "45-80", "fast": true}  (번역 노트 생성, range·fast는 선택)
 	 *   POST /highlight-mirror/polish    {"note": "<note key>"}            (기존 번역 노트 다듬기)
 	 *   POST /highlight-mirror/stop                                        (진행 중인 번역 중단, 이어서 할 수 있음)
 	 */
@@ -2591,7 +3012,7 @@ ${e.stack || ""}`);
 			async translate(p) {
 				let parent = HighlightMirror.server.byKey(p.item);
 				let resume = !!(await HighlightMirror.unfinishedNote(parent));
-				let res = await HighlightMirror.translateItem(parent, { resume });
+				let res = await HighlightMirror.translateItem(parent, { resume, range: String(p.range || ""), fast: p.fast === undefined ? undefined : p.fast === true || p.fast === "true" });
 				return { ok: res.status === "done", resumed: resume, ...res, notes: parent.getNotes().length };
 			},
 
